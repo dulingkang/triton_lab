@@ -567,6 +567,119 @@ P1/P3 那种 >9% 的效应跨两轮稳定（14.1%/14.0%、+9.6%/+10.3%），可�
 
 ---
 
+## 05 · 上游对照：triton#4541（fused-attention tutorial 的反向忽略 causal）
+
+> **这一节和 01–04 不是一类东西**：01–04 是自己写 kernel 量 roofline，05 是**复现一个上游缺陷**，
+> 对象是 Triton 官方 tutorial 文件本身。放进来是因为它用的方法（两个独立参考互证）与 02 的
+> "结构流量不能判 bound、必须用实测份额" 是同一条纪律，而且它是本 lab 唯一一次对外发布的东西。
+
+### 起因：两个候选都判死，第三个才是真的
+
+想给上游提第一枪，先核了两个**自己量到过**的东西，两个都不是缺陷：
+
+| 候选 | 我们量到的 | 核实结果 |
+|---|---|---|
+| `num_warps` × tile 面积 | `BM=BN=256` 时 warps 4→8 差 **2.37×**（寄存器溢出） | **不是缺陷**：上游 `03-matrix-multiplication.py` 的 CUDA autotune 列表里**没有 256×256 + warps4 这一档**（256×256 只在 HIP 列表且 warps=8），教程里也没有相关解释性文字可澄清 |
+| SMEM `101376 B` 口径 | 本机 sm_89 编译期可用上限就是 101376 B（99 KB） | **不是缺陷**：撞见 #12494（正文就写着 101376，问的是 sm_120 上 `triton_kernels` 测试失败，作者已自提原型、需 main 构建）与 #12486（sm_8x 寄存器溢出，PR #12487 已修并在 L40S/A10/A100 复现 → 我们的 sm_89 **加不上新信息**） |
+
+（文件名坑：matmul 教程叫 `03-matrix-multiplication.py`，不叫 `03-matmul.py`，第一发 raw 请求 404 就是名字错。）
+
+**#4541 是真缺陷**：2024-08-19 开、0 评论、`updated_at` 还停在创建当天。
+
+### 源码证据（v3.6.0，就是本机装的版本）
+
+- `_attn_bwd` 签名（364–376 行）**没有 `CAUSAL` 参数**，调用点（592–603 行）也没传；
+- `backward()` 里 `ctx.causal = causal`（562 行）存了**从未使用**；
+- tutorial 自己的测试第 617 行就写着 `@pytest.mark.parametrize("causal", [True])  # FIXME: Non-causal tests do not pass at the moment.`
+
+### 实测（RTX 4060 Laptop，sm_89，torch 2.10.0+cu128；Z=1 H=2 N_CTX=1024 HEAD_DIM=64，fp16，seed 20，sm_scale 0.5）
+
+| triton | causal | dq vs fp32 | dk vs fp32 | dv vs fp32 | 误差占梯度量级 | 门（atol=1e-2） |
+|---|---|---|---|---|---|---|
+| 3.6.0 | **False** | 3.508e-01 | 3.876e-01 | 3.205e-01 | **93% / 96% / 103%** | **FAIL** |
+| 3.6.0 | True | 2.008e-03 | 1.130e-03 | 1.964e-03 | ~0% | PASS |
+| 3.7.0 | False | 4.404e-04 | 2.119e-04 | 1.909e-04 | ~0% | PASS |
+| 3.8.0 | False | 2.244e-04 | 2.119e-04 | 1.909e-04 | ~0% | PASS |
+
+前向两种情况都正常（`out` 1.8e-04 / 4.9e-04）——**坏的只是反向**，与"`causal` 根本没传到 `_attn_bwd`"一致。
+
+### 方法论：为什么必须两个参考
+
+只看一个参考分不出"精度问题"还是"kernel 错"。这里同时比 **fp32 精确 eager** 与
+**tutorial 自带的那份 fp16 eager**：
+
+```
+3.6.0 causal=False  dq:  |tri − fp32ref|          = 3.508e-01
+                        |tri − tutorial fp16 ref| = 3.513e-01   → 互证差 0.2%
+```
+
+两个独立参考**彼此一致**，只有 triton 对不上 → 精度解释不掉，只能是 kernel 错。
+梯度量级本身只有 0.31–0.40，所以这不是边缘误差，是**梯度基本是垃圾**。
+
+### 修复归因
+
+PR **#8565**（commit `dad2ba096`，merged **2025-11-24**，"[Tutorial] Support non-casual in flash attention backward"）
+→ **首个含修复的 release = v3.7.0**（发布 2026-05-07）。`CAUSAL` 在教程里的出现次数：
+3.6.0 = **0**，3.7.0 / 3.8.0 / v3.9.0 / main = **4**。
+**为什么它躺了 16 个月**：#8565 的 PR 正文**没提 4541**，且 #4541 的 timeline 里**没有任何
+cross-referenced / referenced / connected 事件**——从未被关联，自然没人关。
+
+### 被推翻的自我断言（原样留着）
+
+我当场断言"3.7.0 与 3.8.0 的数字**逐位相同**"。跑归档脚本时被自己的输出推翻：
+`dq` 是 4.404e-04 vs 2.244e-04（`dk`/`dv` 才相同）。而两份 tutorial 的 **sha256 完全相同**
+→ 差异来自 **triton 版本本身**（autotune 选到不同 config / 编译），不是教程文本。
+对外评论里写的是实测口径，没有沿用那句错话。
+
+### 上游 tutorial 的 sha256（不入库，用哈希记版本以便重导出）
+
+| 版本 | sha256 | `CAUSAL` 次数 |
+|---|---|---|
+| v3.6.0 | `e37baf3097ca95fdae90ec5412279a7f86da503059747cd8cd996fadd45b88c8` | 0 |
+| v3.7.0 = v3.8.0（逐字节相同） | `5b16be48b7b781ef018931c789b191f3390886ac479bb5df8a3418e5612ab317` | 4 |
+| v3.9.0 = main（逐字节相同） | `36eb1f04b8ae795a554c69529e8c930edc5727a43322b39e87f916c535d7ba63` | 4 |
+
+**不 vendor 上游文件**：Apache-2.0 且属上游，入库会变成"我们的代码"；用 curl 现取 + 哈希锚版本。
+
+### 已对外发布（唯一一次）
+
+评论 <https://github.com/triton-lang/triton/issues/4541#issuecomment-7728945344>
+（2026-12-15，作者 dulingkang，4857 字节，发布后 `gh api` 回读与本地文件逐字节一致；
+issue 仍 open，关不关由维护者定）。
+**口径纪律**：这是 **triage 评论，不是 PR**——上游已修，没有代码可改。对外/简历只能写
+"上游 issue 复现与归档"，**不能写 PR、更不能写"Triton 核心贡献者"**。
+
+### 边界
+
+只测了 `HEAD_DIM=64` / `N_CTX=1024` / `Z=1 H=2` / fp16 / `warp_specialize=False`
+（sm_89 上该 tutorial 不支持 WS）；**未扫** `HEAD_DIM=128`、长序列、fp8 provider。
+
+### 复现
+
+```bash
+# 取某个 release 的 tutorial（不入库）
+curl -sO https://raw.githubusercontent.com/triton-lang/triton/v3.6.0/python/tutorials/06-fused-attention.py
+python3 05_upstream_4541.py --tutorial ./06-fused-attention.py   # 3.6.0：期望 causal=False FAIL，自检一致 rc=0
+
+# 多版本对照不要动已装的主版本（venv 缺 ensurepip 时的退路）
+pip install --target /tmp/t370 triton==3.7.0
+PYTHONPATH=/tmp/t370 python3 05_upstream_4541.py --tutorial ./06-fused-attention.py
+# 跑完复核主版本没被污染
+python3 -c "import triton;print(triton.__version__, triton.__file__)"
+```
+
+### 面试怎么用
+
+> 我给上游提的第一枪不是 PR，是**一条带实测数字的复现评论**——因为核实之后发现上游早修了，
+> 没有代码可改，硬凑一个 PR 才是噪声。我核了两个自己量到的东西（`num_warps` × tile、SMEM 上限），
+> **两个都判死**：上游根本不提供那个配置档 / 已经有人在别的 sm_8x 卡上修过了。
+> 真正确认的缺陷是 #4541：tutorial 的反向 kernel 压根没有 `CAUSAL` 参数，`ctx.causal` 存而不用。
+> 我在 4060 上量到非因果反向的梯度错了 **93–103%**，并且用**两个互相独立的参考**（fp32 精确 +
+> tutorial 自带 fp16）互证排除了"精度问题"——这一步是关键，只看一个参考是分不出来的。
+> 顺带查清它为什么躺了 16 个月：修复 PR 的正文没提这个 issue，timeline 里也没有任何关联事件。
+
+---
+
 ## 待远端大卡复测（**远端规格未核实**）
 
 > 本节此前写的 "RTX PRO 6000 Blackwell / sm_120 / 95 GB" 无实测与文档支撑，已撤销；

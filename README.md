@@ -45,7 +45,8 @@ triton 侧的兼容性风险**已排除**，不必远端试错：3.6.0 的 `back
 | `02_attention_tiled.py` | ✅ 本机跑通，rc=0，三层对拍全 ok | naive 三 kernel（物化 `S`）vs flash 在线 softmax + roofline 标定 + 峰值显存实测 + 闭式倍数校验 |
 | `03_attention_decode.py` | ✅ 本机跑通，rc=0；四次独立运行，**真翻两条 + 压线一条** | decode/KV-cache：fused / split-K(flash-decode) / naive 三写法 + GQA + **L2 驻留判据** + copy/纯读双天花板标定（P6 靠新立的纯读口径才成立）。翻掉的是 P4b（GQA 省显存不省时间）与 P3（`B·H ≥ SM` 只是代理，GQA 组反例）；P2 在 `--heads 8` 下 +23%～+25% 压容差线，判定跨 run 不稳 |
 | `04_matmul.py` | ✅ 本机跑通，rc=0；两轮独立运行，**真翻两条 + 口径错四次** | matmul 铺砖三边分工 + persistent vs grid + `num_stages` 自我证伪 + SMEM 编译期墙。翻掉的是 `TILING.md` §4.3 第 1、3 条：persistent 的差异来自 **occupancy** 不是尾块不均（尾块时间上界只有 6.2%）；"K 方向决定重读次数"**跑前就被流量式子否证**（式子里没有 BK）。正确表述：**BM/BN 决定流量与并行度，BK 决定 SMEM 与流水深度** |
-| `results.md` | ✅ | 01/02/03/04 多次独立运行数据、结论、被推翻的预测、方法论修正、大卡待复测项 |
+| `05_upstream_4541.py` | ✅ 本机跑通，rc=0；3.6.0/3.7.0/3.8.0 三档自检全一致 | **不是 roofline lab，是上游缺陷复现**：triton#4541（tutorial 的反向忽略 `causal`）。3.6.0 复现出非因果反向 dq/dk/dv 错 **93–103%**，3.7.0/3.8.0 已修（#8565）；两个独立参考互证排除精度解释。对外已发一条 triage 评论（**不是 PR**） |
+| `results.md` | ✅ | 01/02/03/04 多次独立运行数据、结论、被推翻的预测、方法论修正、大卡待复测项，**加 §05 上游对照**（#4541 的复现、修复归因、sha256 锚版本、已发布评论与口径纪律） |
 | `TILING.md` | ✅ | 判据顺序六步 + 与 L3/L1 的七条同构映射 + 边界口径（§2 第⑥步、§4.2 都是 03 换来的；§4.3 的跑后对账是 04 换来的） |
 
 02 拿到的最有价值的一条不是"flash 快 4 倍"，而是**加速比有闭式上限**：
@@ -123,9 +124,13 @@ python3 04_matmul.py --warps 4                               # 固定 warps → 
 python3 04_matmul.py --probes p3                             # P3/P5 两臂：BK 16→128（流量与并行度都不变）与 BM/BN 32→256（结构流量 ∝ 1/边长 → ÷8，但时间反而变慢）
 python3 04_matmul.py --probes p6                             # SMEM 编译期墙（只编译不计时）
 python3 04_matmul.py --no-cublas                             # 跳过 cuBLAS 基线（vs cuBLAS 与算力份额列变 "-"）
+
+# 05 不是 roofline lab，是上游缺陷复现：要先取一份对应 release 的 tutorial（不入库）
+curl -sO https://raw.githubusercontent.com/triton-lang/triton/v3.6.0/python/tutorials/06-fused-attention.py
+python3 05_upstream_4541.py --tutorial ./06-fused-attention.py  # 3.6.0：期望 causal=False FAIL，自检一致
 ```
 
-无卡环境：四个脚本都打印提示并返回 0（不是脚本坏了）；可先读 `TILING.md`。
+无卡环境：五个脚本都打印提示并返回 0（不是脚本坏了）；`05` 另外还需要先 curl 一份上游 tutorial。可先读 `TILING.md`。
 `02` 的两类"跑不了"是分开的：**显存 OOM**（naive 的 `S`+`P`，属预期结论）与
 **片上 SMEM OutOfResources**（tile × head_dim 编译期就被拒，属物理墙），报错文本不同。
 
